@@ -19,8 +19,8 @@ screenshots:
     caption: "Sessions in the Hermes Agent dashboard"
     source: https://raw.githubusercontent.com/NousResearch/hermes-agent/e782db3f00b36ab03d60977d1454e9fbdbdebbee/website/static/img/dashboard/admin-sessions.png
 category: ai
-version: "0.23.4"
-release: 5
+version: "0.23.5"
+release: 6
 homepage: https://hermes-agent.nousresearch.com
 license: AGPL-3.0-only
 appLicense: MIT
@@ -60,7 +60,7 @@ inputs:
 compose: |
   services:
     hermes:
-      image: nousresearch/hermes-agent:v0.23.4@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f
+      image: nousresearch/hermes-agent:v0.23.5@sha256:bc79a80fc9cb97521f4380c5d5b2ad88e2469e50fc1d5027339bbb42cc206854
       restart: unless-stopped
       environment:
         HERMES_DASHBOARD: "1"
