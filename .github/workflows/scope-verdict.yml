@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Publish bump scope
+
+on:
+  workflow_call:
+    inputs:
+      number:
+        required: true
+        type: number
+      head:
+        description: The commit whose bump scope status this run can write
+        required: true
+        type: string
+      backfill:
+        required: true
+        type: boolean
+
+permissions: {}
+
+# A status belongs to a commit, so PRs that share a head also share its queue.
+# Read reviews after the queue and hold it through both status writes.
+concurrency:
+  group: bump-scope-${{ inputs.head }}
+  queue: max
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  current:
+    name: Which head to judge
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+      statuses: read
+    outputs:
+      head: ${{ steps.pr.outputs.head }}
+    steps:
+      - name: Confirm the PR after it leaves the queue
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+          EXPECTED_HEAD: ${{ inputs.head }}
+          BACKFILL: ${{ inputs.backfill }}
+          REPOSITORY_ID: ${{ github.event.repository.id }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ && "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
+            jq -r --argjson number "$NUMBER" --argjson repo "$REPOSITORY_ID" '
+              select(.number == $number and .state == "open" and .base.ref == "main" and .base.repo.id == $repo)
+              | .head.sha')
+          [[ -n "$head" ]] || exit 0
+          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          [[ "$head" == "$EXPECTED_HEAD" ]] || exit 0
+          if [[ "$BACKFILL" == true ]]; then
+            # Retry interrupted runs and errors alongside missing statuses.
+            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$head/statuses?per_page=100" |
+              jq -rs '[.[][] | select(.context == "bump scope")][0].state // ""')
+            [[ -z "$state" || "$state" == pending || "$state" == error ]] || exit 0
+          fi
+          printf 'head=%s\n' "$head" >> "$GITHUB_OUTPUT"
+
+  pending:
+    name: Mark pending
+    needs: current
+    if: needs.current.outputs.head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark the head pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+          HEAD: ${{ needs.current.outputs.head }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="bump scope" \
+            -f description="Reading the diff" > /dev/null
+
+  read:
+    name: Recompute the verdict
+    needs: current
+    if: needs.current.outputs.head != ''
+    uses: $/.github/workflows/scope-read.yml
+    permissions:
+      contents: read
+      pull-requests: read
+    with:
+      number: ${{ inputs.number }}
+      head: ${{ needs.current.outputs.head }}
+
+  post:
+    name: Post the verdict
+    needs: [current, pending, read]
+    if: always() && needs.current.outputs.head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Post the head's commit status
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+          HEAD: ${{ needs.current.outputs.head }}
+          STATE: ${{ needs.read.outputs.state }}
+          DESCRIPTION: ${{ needs.read.outputs.description }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          case "$STATE" in
+            success|failure|error) ;;
+            *) STATE=error DESCRIPTION="bump scope couldn't read it. Run it again" ;;
+          esac
+          description=$(printf '%s' "$DESCRIPTION" | tr -d '[:cntrl:]' | cut -c1-140)
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$STATE" -f context="bump scope" \
+            -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
