@@ -1,0 +1,149 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# The publisher calls this workflow from main to read the head's objects
+# with main's Dockwell pin.
+name: Read bump scope
+
+on:
+  workflow_call:
+    inputs:
+      number:
+        required: true
+        type: number
+      head:
+        required: true
+        type: string
+    outputs:
+      state:
+        value: ${{ jobs.scope.outputs.state }}
+      description:
+        value: ${{ jobs.scope.outputs.description }}
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  BUMP_APP: app/dockwell-catalog-bump
+
+jobs:
+  scope:
+    name: Read the diff and registries
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      state: ${{ steps.scope.outputs.state }}
+      description: ${{ steps.scope.outputs.description }}
+    steps:
+      - name: Read the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+          HEAD: ${{ inputs.head }}
+          REPOSITORY_ID: ${{ github.event.repository.id }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ && "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" > "$RUNNER_TEMP/started.json"
+          jq -e --argjson number "$NUMBER" --argjson repo "$REPOSITORY_ID" --arg head "$HEAD" '
+            .number == $number and .base.repo.id == $repo and .base.ref == "main"
+            and .state == "open" and .head.sha == $head' "$RUNNER_TEMP/started.json" > /dev/null
+          # A status belongs to the commit. Include App PRs and local bump refs
+          # that share this head (#726's slice 2 review, H1).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls?state=open&per_page=100" |
+            jq -s --arg head "$HEAD" 'add // [] | map(select(.head.sha == $head))' > "$RUNNER_TEMP/open.json"
+          git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" 'refs/heads/bump/*' > "$RUNNER_TEMP/branches.txt"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/heads/main
+          path: catalog
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Fetch the head as git objects
+        env:
+          NUMBER: ${{ inputs.number }}
+          HEAD: ${{ inputs.head }}
+        run: |
+          git -C catalog fetch -q --no-tags --no-recurse-submodules origin "refs/pull/$NUMBER/head"
+          git -C catalog cat-file -e "$HEAD^{commit}"
+      - name: Read main's Dockwell pin
+        id: dockwell
+        run: |
+          commit=$(tr -d '[:space:]' < catalog/.github/dockwell-commit)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::main's .github/dockwell-commit names no commit"; exit 1; }
+          printf 'commit=%s\n' "$commit" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: Dockwell/dockwell
+          ref: ${{ steps.dockwell.outputs.commit }}
+          path: dockwell
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: dockwell/go.mod
+          cache: false
+      - name: Identify the commit's pull request
+        env:
+          HEAD: ${{ inputs.head }}
+        working-directory: dockwell
+        run: |
+          go build -o "$RUNNER_TEMP/dockwell-catalog" ./cmd/dockwell-catalog
+          "$RUNNER_TEMP/dockwell-catalog" bump scope-whose --head "$HEAD" --app "$BUMP_APP" \
+            --started "$RUNNER_TEMP/started.json" --open "$RUNNER_TEMP/open.json" --branches "$RUNNER_TEMP/branches.txt" > "$RUNNER_TEMP/whose.json"
+      - name: Read the pull request's base, body and approvals
+        env:
+          GH_TOKEN: ${{ github.token }}
+          HEAD: ${{ inputs.head }}
+        run: |
+          number=$(jq -r .number "$RUNNER_TEMP/whose.json")
+          approved=false
+          if [[ "$number" == 0 ]]; then
+            # An App branch without an open PR has no body or approvals.
+            jq '.body = ""' "$RUNNER_TEMP/started.json" > "$RUNNER_TEMP/pr.json"
+          else
+            [[ "$number" =~ ^[1-9][0-9]*$ ]] || exit 1
+            gh api "repos/$GITHUB_REPOSITORY/pulls/$number" > "$RUNNER_TEMP/pr.json"
+            jq -e --arg head "$HEAD" '.state == "open" and .head.sha == $head' "$RUNNER_TEMP/pr.json" > /dev/null
+            # Only each reviewer's latest decisive review, at this exact head.
+            reviewers=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$number/reviews" |
+              jq -rs --arg head "$HEAD" 'add // [] | map(select(.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED"))
+                | group_by(.user.login) | map(max_by(.submitted_at)) | map(select(.state == "APPROVED" and .commit_id == $head)) | .[].user.login')
+            while IFS= read -r reviewer; do
+              [[ -n "$reviewer" ]] || continue
+              permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$reviewer/permission" --jq .permission)
+              if [[ "$permission" == admin || "$permission" == maintain || "$permission" == write ]]; then
+                approved=true
+              fi
+            done <<< "$reviewers"
+          fi
+          jq -r '.body // ""' "$RUNNER_TEMP/pr.json" > "$RUNNER_TEMP/body.md"
+          printf '%s\n' "$approved" > "$RUNNER_TEMP/approved"
+      - name: Judge the commit
+        id: scope
+        env:
+          # Read-only, for GitHub's rate as it reads the app's releases again.
+          GITHUB_TOKEN: ${{ github.token }}
+          HEAD: ${{ inputs.head }}
+        run: |
+          base=$(jq -r .base.sha "$RUNNER_TEMP/pr.json")
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          branch=$(jq -r .branch "$RUNNER_TEMP/whose.json")
+          author=$(jq -r .author "$RUNNER_TEMP/whose.json")
+          flags=(--catalog "$GITHUB_WORKSPACE/catalog" --base "$base" --head "$HEAD" --author "$author" --app "$BUMP_APP"
+            --branch "$branch" --body "$RUNNER_TEMP/body.md")
+          [[ "$(jq -r .cross_repository "$RUNNER_TEMP/whose.json")" != true ]] || flags+=(--cross-repository)
+          [[ "$(cat "$RUNNER_TEMP/approved")" != true ]] || flags+=(--approved)
+          if ! "$RUNNER_TEMP/dockwell-catalog" bump scope "${flags[@]}" > "$RUNNER_TEMP/scope.json"; then
+            jq -n --arg description "bump scope couldn't read it. Run it again" \
+              '{state: "error", description: $description}' > "$RUNNER_TEMP/scope.json"
+          fi
+          jq -r '.why[]? | "- " + .' "$RUNNER_TEMP/scope.json" >> "$GITHUB_STEP_SUMMARY"
+          state=$(jq -r '.state | select(. == "success" or . == "failure" or . == "error")' "$RUNNER_TEMP/scope.json")
+          [[ -n "$state" ]] || exit 1
+          description=$(jq -r .description "$RUNNER_TEMP/scope.json" | tr -d '[:cntrl:]' | cut -c1-140)
+          printf 'state=%s\ndescription=%s\n' "$state" "$description" >> "$GITHUB_OUTPUT"
+          printf 'bump scope: %s, %s\n' "$state" "$description"

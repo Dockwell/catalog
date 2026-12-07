@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Request bump scope
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  request:
+    name: Request a scope verdict
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Where to find the verdict
+        run: |
+          echo "The **bump scope** commit status records the verdict. This run requests an evaluation." >> "$GITHUB_STEP_SUMMARY"
