@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+name: Test bump scope workflows
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/scope*.yml'
+      - '.github/workflows/review.yml'
+      - '.github/tests/**'
+
+permissions: {}
+
+jobs:
+  fixtures:
+    name: Run bump scope fixtures
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 .github/tests/test_scope_workflows.py
