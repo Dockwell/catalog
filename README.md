@@ -44,3 +44,5 @@ An entry that needs more than the defaults has a policy in `updates/<id>.yaml`, 
 ## Licence
 
 The entries are AGPL-3.0-only, as Dockwell is: see [LICENSE](LICENSE). The images are the apps' own, and keep their own terms: see [entries/media/NOTICE.txt](entries/media/NOTICE.txt).
+
+<!-- Temporary CI smoke test for catalog issue 63. -->
