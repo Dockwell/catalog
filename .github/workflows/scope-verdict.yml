@@ -18,7 +18,7 @@ on:
 permissions: {}
 
 # A status belongs to a commit, so PRs that share a head also share its queue.
-# Read reviews after the queue and hold it through both status writes.
+# Read reviews after the queue and hold it through the final status write.
 concurrency:
   group: bump-scope-${{ inputs.head }}
   queue: max
@@ -38,8 +38,9 @@ jobs:
       statuses: read
     outputs:
       head: ${{ steps.pr.outputs.head }}
+      number: ${{ steps.pr.outputs.number }}
     steps:
-      - name: Confirm the PR after it leaves the queue
+      - name: Find an open PR at the queued head
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
@@ -49,25 +50,36 @@ jobs:
           REPOSITORY_ID: ${{ github.event.repository.id }}
         run: |
           [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$EXPECTED_HEAD" =~ ^[0-9a-f]{40}$ && "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
-          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
-            jq -r --argjson number "$NUMBER" --argjson repo "$REPOSITORY_ID" '
-              select(.number == $number and .state == "open" and .base.ref == "main" and .base.repo.id == $repo)
-              | .head.sha')
-          [[ -n "$head" ]] || exit 0
-          [[ "$head" =~ ^[0-9a-f]{40}$ ]] || exit 1
-          [[ "$head" == "$EXPECTED_HEAD" ]] || exit 0
+          number=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$NUMBER" |
+            jq -r --argjson number "$NUMBER" --argjson repo "$REPOSITORY_ID" --arg head "$EXPECTED_HEAD" '
+              select(.number == $number and .state == "open" and .base.ref == "main"
+                and .base.repo.id == $repo and .head.sha == $head) | .number')
+          if [[ -z "$number" ]]; then
+            number=$(gh api -X GET --paginate "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main -F per_page=100 |
+              jq -rs --argjson repo "$REPOSITORY_ID" --arg head "$EXPECTED_HEAD" '
+                add // [] | map(select(.state == "open" and .base.ref == "main"
+                  and .base.repo.id == $repo and .head.sha == $head))
+                | min_by(.number) | .number // empty')
+          fi
+          [[ -n "$number" ]] || exit 0
+          [[ "$number" =~ ^[1-9][0-9]*$ ]] || exit 1
+          latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$EXPECTED_HEAD/status?per_page=100" |
+            jq -cs '[.[].statuses[] | select(.context == "bump scope")][0] // {}')
           if [[ "$BACKFILL" == true ]]; then
             # Retry interrupted runs and errors alongside missing statuses.
-            state=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$head/statuses?per_page=100" |
-              jq -rs '[.[][] | select(.context == "bump scope")][0].state // ""')
+            state=$(jq -r '.state // ""' <<< "$latest")
             [[ -z "$state" || "$state" == pending || "$state" == error ]] || exit 0
+          else
+            # A newer request already replaced this run's pending marker.
+            target="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            jq -e --arg url "$target" '.state == "pending" and .target_url == $url' <<< "$latest" > /dev/null || exit 0
           fi
-          printf 'head=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'head=%s\nnumber=%s\n' "$EXPECTED_HEAD" "$number" >> "$GITHUB_OUTPUT"
 
   pending:
-    name: Mark pending
+    name: Mark a backfill pending
     needs: current
-    if: needs.current.outputs.head != ''
+    if: inputs.backfill && needs.current.outputs.head != ''
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -76,29 +88,32 @@ jobs:
       - name: Mark the head pending
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ inputs.number }}
+          NUMBER: ${{ needs.current.outputs.number }}
           HEAD: ${{ needs.current.outputs.head }}
         run: |
           [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          target="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
           gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="bump scope" \
-            -f description="Reading the diff" > /dev/null
+            -f description="Reading the diff" -f target_url="$target" > /dev/null
 
   read:
     name: Recompute the verdict
-    needs: current
-    if: needs.current.outputs.head != ''
+    needs: [current, pending]
+    if: >-
+      !cancelled() && needs.current.outputs.head != ''
+      && (needs.pending.result == 'success' || (!inputs.backfill && needs.pending.result == 'skipped'))
     uses: $/.github/workflows/scope-read.yml
     permissions:
       contents: read
       pull-requests: read
     with:
-      number: ${{ inputs.number }}
+      number: ${{ fromJSON(needs.current.outputs.number || '0') }}
       head: ${{ needs.current.outputs.head }}
 
   post:
     name: Post the verdict
-    needs: [current, pending, read]
-    if: always() && needs.current.outputs.head != ''
+    needs: [current, read]
+    if: "!cancelled() && needs.current.outputs.head != '' && needs.read.result != 'skipped'"
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -107,7 +122,7 @@ jobs:
       - name: Post the head's commit status
         env:
           GH_TOKEN: ${{ github.token }}
-          NUMBER: ${{ inputs.number }}
+          NUMBER: ${{ needs.current.outputs.number }}
           HEAD: ${{ needs.current.outputs.head }}
           STATE: ${{ needs.read.outputs.state }}
           DESCRIPTION: ${{ needs.read.outputs.description }}
@@ -118,5 +133,37 @@ jobs:
             *) STATE=error DESCRIPTION="bump scope couldn't read it. Run it again" ;;
           esac
           description=$(printf '%s' "$DESCRIPTION" | tr -d '[:cntrl:]' | cut -c1-140)
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$STATE" -f context="bump scope" \
-            -f description="$description" -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" > /dev/null
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/"
+          target="$run_url$GITHUB_RUN_ID"
+          # The newest request owns the status. Event runs never reclaim it.
+          marker=$(gh api --paginate "repos/$GITHUB_REPOSITORY/commits/$HEAD/status?per_page=100" |
+            jq -rs --arg url "$target" '
+              [.[].statuses[] | select(.context == "bump scope")][0]
+              | select(.state == "pending" and .target_url == $url) | .id')
+          [[ -n "$marker" ]] || exit 0
+          [[ "$marker" =~ ^[1-9][0-9]*$ ]] || exit 1
+          verdict=$(gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state="$STATE" -f context="bump scope" \
+            -f description="$description" -f target_url="$target" --jq .id)
+          [[ "$verdict" =~ ^[1-9][0-9]*$ ]] || exit 1
+
+          # A request can mark pending between the guard and the verdict write.
+          # Restore the newest such marker while this verdict still shows.
+          history_path="repos/$GITHUB_REPOSITORY/commits/$HEAD/statuses?per_page=100"
+          history=$(gh api "$history_path")
+          if ! jq -e --argjson marker "$marker" --argjson verdict "$verdict" '
+            any(.[]; .id == $marker) and any(.[]; .id == $verdict)' <<< "$history" > /dev/null; then
+            history=$(gh api --paginate "$history_path" | jq -cs 'add // []')
+          fi
+          newer=$(jq -r --argjson marker "$marker" --argjson verdict "$verdict" --arg url "$target" '
+            map(select(.context == "bump scope")) | map(.id) as $ids
+            | ($ids | index($verdict)) as $written | ($ids | index($marker)) as $before
+            | if $written == null or $before == null or $written >= $before then
+                error("The pending marker or verdict is missing from the expected status history")
+              elif $written == 0 then
+                .[1:$before] | map(select(.state == "pending" and .target_url != $url))[0].target_url // empty
+              else empty end' <<< "$history")
+          if [[ -n "$newer" ]]; then
+            [[ "$newer" == "$run_url"* && "${newer#"$run_url"}" =~ ^[0-9]+$ ]] || exit 1
+            gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="bump scope" \
+              -f description="Waiting to read" -f target_url="$newer" > /dev/null
+          fi

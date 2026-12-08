@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 # Dockwell's ADR 0100: whether a commit can be taken without a person. The PR and
-# review workflows wake this workflow on main. It verifies the source repository,
-# ref and SHA against an open PR into main (#726's slice 2 re-check, N1).
-# scope-batch.yml passes live PR/head pairs to scope-verdict.yml, which holds one
-# queue per status SHA through the read and writes (#726's slice 2 review, L4).
+# review workflows wake this workflow on main. It verifies the source repository
+# and ref against a PR into main (#726's slice 2 re-check, N1).
+# scope-batch.yml passes PR/head pairs to scope-verdict.yml, which holds one
+# queue per status SHA through the read and verdict (#726's slice 2 review, L4).
+# A PR or review request marks the SHA pending before joining that queue (#63).
+# When a run reaches the front, it finds an open PR into main at that SHA.
 # scope-read.yml uses main's pinned Dockwell and the head's git objects. It cannot
 # post, and the status writers use only its new verdict (#726's slice 2 review, L7).
 # scope-whose judges the App's commit whichever PR started the run (H1). A
@@ -34,8 +36,10 @@ jobs:
       pull-requests: read
     outputs:
       batches: ${{ steps.prs.outputs.batches }}
+      event_number: ${{ steps.prs.outputs.event_number }}
+      event_head: ${{ steps.prs.outputs.event_head }}
     steps:
-      - name: Resolve open pull requests into main
+      - name: Resolve pull requests into main
         id: prs
         env:
           GH_TOKEN: ${{ github.token }}
@@ -53,24 +57,35 @@ jobs:
             exit 0
           }
           [[ "$REPOSITORY_ID" =~ ^[1-9][0-9]*$ ]] || exit 1
-          args=(-X GET --paginate "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f base=main -F per_page=100)
+          args=(-X GET --paginate "repos/$GITHUB_REPOSITORY/pulls" -f base=main -F per_page=100)
           case "$EVENT:$WORKFLOW" in
             pull_request:.github/workflows/scope-signal.yml|pull_request_review:.github/workflows/review.yml)
               [[ -n "$HEAD_REPO_ID" && -n "$HEAD_OWNER" && -n "$HEAD_BRANCH" ]] || nothing "The source repository or ref is unavailable."
               [[ "$HEAD_REPO_ID" =~ ^[1-9][0-9]*$ && "$HEAD_OWNER" =~ ^[a-zA-Z0-9_-]+$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
               # workflow_run.pull_requests can be empty for forks. Compare the
-              # GitHub-provided source identity against the current PR.
-              pulls=$(gh api "${args[@]}" -f "head=$HEAD_OWNER:$HEAD_BRANCH" |
+              # GitHub-provided source identity against the PR. It may have
+              # moved or closed already. Find a live PR at the run's SHA before
+              # marking it pending.
+              source=$(gh api "${args[@]}" -f state=all -f "head=$HEAD_OWNER:$HEAD_BRANCH" |
                 jq -cs --argjson repo "$REPOSITORY_ID" --argjson source "$HEAD_REPO_ID" --arg ref "$HEAD_BRANCH" --arg sha "$HEAD" '
                   add // [] | map(select(.base.repo.id == $repo and .base.ref == "main"
-                    and .state == "open" and .head.repo.id == $source and .head.ref == $ref and .head.sha == $sha)
-                    | {number, head: .head.sha})')
+                    and .head.repo.id == $source and .head.ref == $ref) | {number, state, head: .head.sha})
+                  | sort_by(.state != "open", .head != $sha, .number) | .[0]')
+              [[ "$source" != null ]] || nothing "The source does not match a pull request into main."
+              pulls=$(jq -c --arg sha "$HEAD" '[select(.state == "open" and .head == $sha) | {number, head}]' <<< "$source")
+              if [[ "$pulls" == '[]' ]]; then
+                pulls=$(gh api "${args[@]}" -f state=open |
+                  jq -cs --argjson repo "$REPOSITORY_ID" --arg sha "$HEAD" '
+                    add // [] | map(select(.state == "open" and .base.ref == "main"
+                      and .base.repo.id == $repo and .head.sha == $sha) | {number, head: .head.sha})
+                    | sort_by(.number) | .[:1]')
+              fi
               ;;
             schedule:.github/workflows/bump.yml)
               [[ "$HEAD_REPO_ID" == "$REPOSITORY_ID" && "$HEAD_BRANCH" == main ]] || nothing "The scheduled Bump did not run on catalog main."
               # Includes PRs opened before this workflow was on main and PRs
               # whose heads could not wake it.
-              pulls=$(gh api "${args[@]}" |
+              pulls=$(gh api "${args[@]}" -f state=open |
                 jq -cs --argjson repo "$REPOSITORY_ID" '
                   add // [] | map(select(.base.repo.id == $repo and .base.ref == "main" and .state == "open")
                     | {number, head: .head.sha})')
@@ -79,10 +94,13 @@ jobs:
               nothing "This workflow completion does not request a scope verdict."
               ;;
           esac
-          [[ "$pulls" != '[]' ]] || nothing "There is no matching open pull request into main."
+          [[ "$pulls" != '[]' ]] || nothing "No pull request into main matches this completion."
           jq -e 'all(.[];
             (.number | type == "number" and . >= 1 and . == floor)
             and (.head | type == "string" and test("^[0-9a-f]{40}$")))' <<< "$pulls" > /dev/null
+          if [[ "$EVENT" != schedule ]]; then
+            jq -r '.[0] | "event_number=\(.number)\nevent_head=\(.head)"' <<< "$pulls" >> "$GITHUB_OUTPUT"
+          fi
           # Give each batch its own matrix so all API pages fit past the
           # 256-leg limit of a single matrix.
           batches=$(jq -c '
@@ -90,10 +108,32 @@ jobs:
               | {pulls: (.[$start:$start+100] | tojson)}]' <<< "$pulls")
           printf 'batches=%s\n' "$batches" >> "$GITHUB_OUTPUT"
 
+  mark:
+    name: Mark pending before queueing
+    needs: resolve
+    if: needs.resolve.outputs.event_head != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      statuses: write
+    steps:
+      - name: Mark the head pending
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ needs.resolve.outputs.event_number }}
+          HEAD: ${{ needs.resolve.outputs.event_head }}
+        run: |
+          [[ "$NUMBER" =~ ^[1-9][0-9]*$ && "$HEAD" =~ ^[0-9a-f]{40}$ ]] || exit 1
+          target="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD" -f state=pending -f context="bump scope" \
+            -f description="Waiting to read" -f target_url="$target" > /dev/null
+
   judge:
     name: Judge pull requests
-    needs: resolve
-    if: needs.resolve.outputs.batches != '[]'
+    needs: [resolve, mark]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.batches != '[]'
+      && (needs.mark.result == 'success' || (github.event.workflow_run.event == 'schedule' && needs.mark.result == 'skipped'))
     strategy:
       fail-fast: false
       max-parallel: 1

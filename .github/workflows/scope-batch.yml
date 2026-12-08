@@ -5,7 +5,7 @@ on:
   workflow_call:
     inputs:
       pulls:
-        description: JSON array of open pull request numbers and head SHAs
+        description: JSON array of pull request numbers and the head SHAs to judge
         required: true
         type: string
       backfill:
