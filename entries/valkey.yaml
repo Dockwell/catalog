@@ -15,8 +15,8 @@ features:
   - "Queues, counters and pub/sub"
   - "Append-only persistence"
 category: databases
-version: "9.2.1"
-release: 1
+version: "9.2.2"
+release: 2
 homepage: https://valkey.io
 license: AGPL-3.0-only
 appLicense: BSD-3-Clause
@@ -39,7 +39,7 @@ databases: [valkey]
 compose: |
   services:
     valkey:
-      image: valkey/valkey:9.2.1@sha256:1b0f8bddc9e92cfb06880738844dcfab84133c7b6a4825f5379cfcd7b8d53c70
+      image: valkey/valkey:9.2.2@sha256:1789cb9924bde095461d6d1f4543deefa5929aaff7808a86f4b8f0f275a60b91
       restart: unless-stopped
       command: ["valkey-server", "--requirepass", "${VALKEY_PASSWORD}", "--appendonly", "yes"]
       environment:
