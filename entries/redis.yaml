@@ -15,8 +15,8 @@ features:
   - "Queues, counters and pub/sub"
   - "Append-only persistence"
 category: databases
-version: "8.10.4"
-release: 5
+version: "8.12.0"
+release: 6
 homepage: https://redis.io
 license: AGPL-3.0-only
 appLicense: AGPL-3.0-only
@@ -39,7 +39,7 @@ databases: [redis]
 compose: |
   services:
     redis:
-      image: redis:8.10.4@sha256:61b05b563092d4dcf03353c73d60e7a3b085c2807dff7491579b886e2f1b0b75
+      image: redis:8.12.0@sha256:56a1737794e36c3ebe8a4544a8ab421af3ab1a6488fb2238aec228c404933fed
       restart: unless-stopped
       command: ["redis-server", "--requirepass", "${REDIS_PASSWORD}", "--appendonly", "yes"]
       environment:
