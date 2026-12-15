@@ -19,8 +19,8 @@ screenshots:
     caption: "Files in the SFTPGo web client"
     source: https://raw.githubusercontent.com/sftpgo/docs/e68d37804d7d4f8500de7dd3f6d34ed473a84abc/docs/assets/img/web-client-files.png
 category: storage
-version: "2.7.6"
-release: 1
+version: "2.8.0"
+release: 2
 homepage: https://sftpgo.com
 license: AGPL-3.0-only
 appLicense: AGPL-3.0-only
@@ -54,7 +54,7 @@ inputs:
 compose: |
   services:
     sftpgo:
-      image: drakkan/sftpgo:v2.7.6@sha256:1edd28d80de2a008863fbfc58c8ff7db47b1b410bae48d4e6076192337809b11
+      image: drakkan/sftpgo:v2.8.0@sha256:0696fa76dce518256ab2defbe64be3a2cc8ec3c64e419069ba35a877cc3f236a
       restart: unless-stopped
       environment:
         SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
