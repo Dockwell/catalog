@@ -25,9 +25,10 @@ vaultwarden_owner() {
 }
 
 # vaultwarden_sign_in signs in to Vaultwarden as Bitwarden's apps do, with what stands
-# for the master password's hash, and prints the status and what it answered.
+# for the master password's hash, and prints the status and what it answered. It sends
+# the version the apps send, as 1.38.0 and later refuse a sign-in without it.
 vaultwarden_sign_in() {
-  curl -sS --max-time 15 -w '\n%{http_code}' --data-urlencode grant_type=password --data-urlencode username=owner@example.com \
+  curl -sS --max-time 15 -w '\n%{http_code}' -H 'Bitwarden-Client-Version: 2026.11.0' --data-urlencode grant_type=password --data-urlencode username=owner@example.com \
     --data-urlencode "password=$2" --data-urlencode 'scope=api offline_access' --data-urlencode client_id=web --data-urlencode deviceType=10 \
     --data-urlencode deviceIdentifier=0d5b4c2e-7c3e-4b6a-9f7a-1e2d3c4b5a69 --data-urlencode deviceName=e2e "http://127.0.0.1:$1/identity/connect/token"
 }
