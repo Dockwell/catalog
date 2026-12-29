@@ -15,8 +15,8 @@ features:
   - "Works with a tunnel in your Cloudflare account"
   - "Runs as a background connector"
 category: networking
-version: "2026.12.1"
-release: 6
+version: "2026.12.2"
+release: 7
 homepage: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/
 license: AGPL-3.0-only
 appLicense: Apache-2.0
@@ -33,7 +33,7 @@ inputs:
 compose: |
   services:
     tunnel:
-      image: cloudflare/cloudflared:2026.12.1@sha256:f982e967f083fdb1c6da08954f21e839e117c269f914ec84bfb364f944788cc7
+      image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
       restart: unless-stopped
       network_mode: host
       command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
