@@ -19,8 +19,8 @@ screenshots:
     caption: "The new-api dashboard"
     source: https://raw.githubusercontent.com/QuantumNous/new-api/bd6bb53019fb7e21804b31ab7365c9b2097f4b6c/assets/screenshots/dashboard.en.jpg
 category: ai
-version: "0.13.2"
-release: 1
+version: "1.0.0"
+release: 2
 homepage: https://www.newapi.ai
 license: AGPL-3.0-only
 appLicense: AGPL-3.0-only
@@ -44,7 +44,7 @@ inputs:
 compose: |
   services:
     new-api:
-      image: calciumion/new-api:v0.13.2@sha256:0c6aa7afce4747f0fc4fab9c7934d7c2e4b69fda6844065acca6a5e1bf258506
+      image: calciumion/new-api:v1.0.0@sha256:bfe5e40a3e03e2289857f2976ae91501c2af3f8710ae6e88bdc143d1f51241f4
       restart: unless-stopped
       environment:
         SESSION_SECRET: ${SESSION_SECRET}
